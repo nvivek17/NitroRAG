@@ -1,19 +1,10 @@
 #pragma once
-
 #include <iostream>
 #include <cstdint>
 #include <algorithm>
 #include <vector>
 #include <cmath>
-#include <stack>
-#include <cctype>
-#include <iomanip>
 #include <queue>
-#include <deque>
-#include <set>
-#include <map>
-#include <unordered_map>
-#include <unordered_set>
 #include <chrono>
 #include <random>
 #include <fstream>
@@ -22,9 +13,11 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <immintrin.h>
-#include "retriever.hpp"
 #include <omp.h>
+#include <iomanip>
+#include <numeric>
 
+using namespace std;
 
 struct alignas(64) Nitro_IndexHeader {
     size_t num_nodes;
@@ -32,37 +25,72 @@ struct alignas(64) Nitro_IndexHeader {
     int dimensions;
     int global_medoid_id; 
     float global_sigma_subset;
-    float global_sigma_range;
+    float global_sigma_price;
+    float inv_sigma_subset;
+    float inv_sigma_price;
 };
 
 template<int n_DIMS, int max_degree>
 struct alignas(1024) Nitro_DiskNode {
-    float vector_data[n_DIMS];        
-    int num_neighbours;               
-    int neighbours[max_degree];   
-    int dummy_padding;    
-    uint64_t bitmap;     
-    float numeric_attr;   
+    float vector_data[n_DIMS]; //512 
+    int neighbours[max_degree]; //400      
+    float price;          //4
+    int num_neighbours;      //4         
+    alignas(32) int32_t categories[8]; //32
 };
 
 struct NitroCandidate {
     float penalty; 
     float v_dist;   
     int id;         
-
     bool operator<(const NitroCandidate& other) const {
-        if (std::abs(penalty - other.penalty) > 1e-5f) return penalty < other.penalty;
+        if (std::abs(penalty - other.penalty) > 1e-2f) return penalty < other.penalty;
         return v_dist < other.v_dist;
     }
-
     bool operator>(const NitroCandidate& other) const {
-        if (std::abs(penalty - other.penalty) > 1e-5f) return penalty > other.penalty;
+        if (std::abs(penalty - other.penalty) > 1e-2f) return penalty > other.penalty;
         return v_dist > other.v_dist;
     }
 };
 
-struct alignas(64) PaddedLock {
-    omp_lock_t lock;
+struct alignas(64) PaddedLock { omp_lock_t lock; };
+
+template <class T, class Container = std::vector<T>, class Compare = std::less<typename Container::value_type>>
+class FastQueue : public std::priority_queue<T, Container, Compare> {
+public:
+    void clear() { this->c.clear(); }
+    void reserve(size_t n) { this->c.reserve(n); }
+    const Container& get_container() const { return this->c; }
+};
+
+struct ThreadWorkspace {
+    vector<uint32_t> visited;
+    uint32_t query_id;
+    
+    FastQueue<NitroCandidate, vector<NitroCandidate>, greater<NitroCandidate>> mh_sp, mh_cat, mh_rng, mh_jnt;
+    FastQueue<NitroCandidate, vector<NitroCandidate>, less<NitroCandidate>> tl_sp, tl_cat, tl_rng, tl_jnt;
+    
+    vector<int> all_visited;
+    
+    ThreadWorkspace(size_t n) : visited(n, 0), query_id(0) {
+        mh_sp.reserve(500); tl_sp.reserve(500);
+        mh_cat.reserve(500); tl_cat.reserve(500);
+        mh_rng.reserve(500); tl_rng.reserve(500);
+        mh_jnt.reserve(500); tl_jnt.reserve(500);
+        all_visited.reserve(2000);
+    }
+    
+    void reset() {
+        query_id++;
+        mh_sp.clear(); tl_sp.clear();
+        mh_cat.clear(); tl_cat.clear();
+        mh_rng.clear(); tl_rng.clear();
+        mh_jnt.clear(); tl_jnt.clear();
+        all_visited.clear();
+    }
+};
+struct alignas(32) PaddedQueryCats {
+    int32_t cats[8];
 };
 
 template<int n_DIMS, int max_degree>
@@ -77,639 +105,532 @@ public:
     Nitro_DiskNode<n_DIMS, max_degree>* nodes;
 
     inline float l2_distance(const float* v1, const float* v2) const {
-        __m256 sum = _mm256_setzero_ps();
-        for(int i = 0; i < n_DIMS; i += 8) {
-            __m256 va = _mm256_loadu_ps(&v1[i]);
-            __m256 vb = _mm256_loadu_ps(&v2[i]);
-            __m256 diff = _mm256_sub_ps(va, vb);
-            sum = _mm256_fmadd_ps(diff, diff, sum);
+        __m256 sum0 = _mm256_setzero_ps();
+        __m256 sum1 = _mm256_setzero_ps();
+        __m256 sum2 = _mm256_setzero_ps();
+        __m256 sum3 = _mm256_setzero_ps();
+
+        for(int i = 0; i < n_DIMS; i += 32) {
+            __m256 d0 = _mm256_sub_ps(_mm256_load_ps(v1 + i), _mm256_load_ps(v2 + i));
+            __m256 d1 = _mm256_sub_ps(_mm256_load_ps(v1 + i + 8), _mm256_load_ps(v2 + i + 8));
+            __m256 d2 = _mm256_sub_ps(_mm256_load_ps(v1 + i + 16), _mm256_load_ps(v2 + i + 16));
+            __m256 d3 = _mm256_sub_ps(_mm256_load_ps(v1 + i + 24), _mm256_load_ps(v2 + i + 24));
+            sum0 = _mm256_fmadd_ps(d0, d0, sum0);
+            sum1 = _mm256_fmadd_ps(d1, d1, sum1);
+            sum2 = _mm256_fmadd_ps(d2, d2, sum2);
+            sum3 = _mm256_fmadd_ps(d3, d3, sum3);
         }
-        __m128 vlow = _mm256_castps256_ps128(sum);
-        __m128 vhigh = _mm256_extractf128_ps(sum, 1);
+        sum0 = _mm256_add_ps(sum0, sum1);
+        sum2 = _mm256_add_ps(sum2, sum3);
+        sum0 = _mm256_add_ps(sum0, sum2);
+
+        __m128 vlow = _mm256_castps256_ps128(sum0);
+        __m128 vhigh = _mm256_extractf128_ps(sum0, 1);
         vlow = _mm_add_ps(vlow, vhigh);
-        __m128 _shuffle = _mm_movehdup_ps(vlow);
-        __m128 sums = _mm_add_ps(vlow, _shuffle);
-        _shuffle = _mm_movehl_ps(_shuffle, sums);
-        sums = _mm_add_ss(sums, _shuffle);
+        __m128 shuf = _mm_movehdup_ps(vlow);
+        __m128 sums = _mm_add_ps(vlow, shuf);
+        shuf = _mm_movehl_ps(shuf, sums);
+        sums = _mm_add_ss(sums, shuf);
         return _mm_cvtss_f32(sums);
     }
 
-
-    inline float get_query_penalty(uint64_t n_bit, float n_attr, uint64_t q_bit, float q_min, float q_max) const {
-        int missing_bits = (q_bit == 0) ? 0 : __builtin_popcountll(q_bit & ~n_bit);
-        float norm_sub = (float)(missing_bits/header->global_sigma_subset);
-        float range_dist = 0.0f;
-        if (n_attr < q_min) range_dist =q_min -n_attr;
-        else if (n_attr > q_max) range_dist =n_attr-q_max;
-        float norm_rng = range_dist/header->global_sigma_range;
-        return norm_sub +norm_rng;
+   inline float get_cat_penalty(const int32_t* cat_p, const int32_t* cat_q) const {
+        __m256i p = _mm256_load_si256((const __m256i*)cat_p);
+        __m256i q = _mm256_load_si256((const __m256i*)cat_q);        
+        __m256i cmp = _mm256_cmpeq_epi32(p, q);
+        int match_mask = _mm256_movemask_ps(_mm256_castsi256_ps(cmp));
+        int mismatch = 8 - __builtin_popcount(match_mask);
+        return mismatch * header->inv_sigma_subset;
     }
 
-    inline float get_node_penalty(uint64_t bit_p, float attr_p, uint64_t bit_q, float attr_q) const {
-        int diff_bits = __builtin_popcountll(bit_p ^ bit_q);
-        float norm_sub = (float)diff_bits / header->global_sigma_subset;
-        
-        float range_dist = std::abs(attr_p - attr_q);
-        float norm_rng = range_dist / header->global_sigma_range;
+    inline float get_rng_penalty(float price_p, float price_q) const {
+        return std::abs(price_p - price_q) * header->inv_sigma_price;
+    }
 
-        return norm_sub + norm_rng;
+   inline float get_query_penalty(const int32_t* node_cats, float n_price, const int32_t* q_cats, const float* q_rng) const {
+        __m256i n_c = _mm256_load_si256((const __m256i*)node_cats);
+        __m256i q_c = _mm256_load_si256((const __m256i*)q_cats);
+        __m256i eq_mask = _mm256_cmpeq_epi32(n_c, q_c);
+        __m256i wildcard = _mm256_set1_epi32(-1);
+        __m256i ignore_mask = _mm256_cmpeq_epi32(q_c, wildcard);        
+        __m256i valid_mask = _mm256_or_si256(eq_mask, ignore_mask);        
+        int match_mask = _mm256_movemask_ps(_mm256_castsi256_ps(valid_mask));
+        int mismatch = 8 - __builtin_popcount(match_mask);
+        float pen_sub = mismatch * header->inv_sigma_subset;
+        
+        float pen_rng = 0.0f;
+        if (q_rng[0] != -1.0f) {
+            if (n_price < q_rng[0]) pen_rng = (q_rng[0] - n_price) * header->inv_sigma_price;
+            else if (n_price > q_rng[1]) pen_rng = (n_price - q_rng[1]) * header->inv_sigma_price;
+        }        
+        return pen_sub + pen_rng;
     }
 
     void compute_global_statistics() {
         size_t n = header->num_nodes;
-        const int BATCH_SIZE = 10000;
-        int MAX_BATCHES = 50;
-
-        double total_sum_bits = 0.0, total_sq_bits = 0.0;
-        double total_sum_rng = 0.0,  total_sq_rng = 0.0;
-        int total_samples = 0;
-        double prev_sigma_sub = -1.0, prev_sigma_rng = -1.0;
+        double total_sum_cat = 0.0, total_sq_cat = 0.0;
+        double total_sum_prc = 0.0, total_sq_prc = 0.0;
+        
         mt19937 rng(42);
-        uniform_int_distribution<int> dist_nodes(0, n - 1);
+        uniform_int_distribution<int> dist(0, n - 1);
 
-        for (int b = 0; b < MAX_BATCHES; b++) {
-            double batch_sum_bits = 0.0, batch_sq_bits = 0.0;
-            double batch_sum_rng = 0.0,  batch_sq_rng = 0.0;
-            #pragma omp parallel
-            {
-                mt19937 local_rng(42 ^ omp_get_thread_num() ^ b);                 
-                #pragma omp for reduction(+:batch_sum_bits, batch_sq_bits, batch_sum_rng, batch_sq_rng)
-                for(int i = 0; i < BATCH_SIZE; i++) {
-                    int id1 = dist_nodes(local_rng);
-                    int id2 = dist_nodes(local_rng);
-                    double h_dist = (double)__builtin_popcountll(nodes[id1].bitmap ^ nodes[id2].bitmap);
-                    double r_dist = std::abs(nodes[id1].numeric_attr - nodes[id2].numeric_attr);
-                    batch_sum_bits += h_dist;
-                    batch_sq_bits  += (h_dist * h_dist);
-                    batch_sum_rng += r_dist;
-                    batch_sq_rng  += (r_dist * r_dist);
-                }
-            }
-
-            total_sum_bits+= batch_sum_bits;
-            total_sq_bits+= batch_sq_bits;
-            total_sum_rng+= batch_sum_rng;
-            total_sq_rng+= batch_sq_rng;
-            total_samples+= BATCH_SIZE;
-
-            double mean_bits= total_sum_bits/total_samples;
-            double mean_rng = total_sum_rng/total_samples;
-
-            double var_bits= (total_sq_bits / total_samples) - (mean_bits * mean_bits);
-            double var_rng= (total_sq_rng / total_samples) - (mean_rng * mean_rng);
-
-            if (var_bits<0) var_bits= 0;
-            if (var_rng<0) var_rng= 0;
-
-            double current_sigma_sub = sqrt(var_bits);
-            double current_sigma_rng = sqrt(var_rng);
-
-            if (b > 0) { 
-                double diff_sub = std::abs(current_sigma_sub-prev_sigma_sub) /(prev_sigma_sub + 1e-6);
-                double diff_rng = std::abs(current_sigma_rng-prev_sigma_rng) /(prev_sigma_rng + 1e-6);
-
-                if (diff_sub < 0.005 && diff_rng < 0.005) {
-                    header->global_sigma_subset = current_sigma_sub;
-                    header->global_sigma_range  = current_sigma_rng;
-                    cout << "Distribution Converged after " << total_samples << " samples" << endl;
-                    break;
-                }
-            }
-            prev_sigma_sub = current_sigma_sub;
-            prev_sigma_rng = current_sigma_rng;
-            header->global_sigma_subset = current_sigma_sub;
-            header->global_sigma_range  = current_sigma_rng;
+        for (int i = 0; i < 50000; i++) {
+            int id1 = dist(rng);
+            int id2 = dist(rng);
+            double dist_cat = 0;
+            for(int j=0; j<7; j++) if(nodes[id1].categories[j] != nodes[id2].categories[j]) dist_cat += 1.0;
+            total_sum_cat += dist_cat; total_sq_cat += (dist_cat * dist_cat);
+            
+            double dist_prc = std::abs(nodes[id1].price - nodes[id2].price);
+            total_sum_prc += dist_prc; total_sq_prc += (dist_prc * dist_prc);
         }
+        
+        header->global_sigma_subset = sqrt(max(0.0, (total_sq_cat / 50000.0) - pow(total_sum_cat / 50000.0, 2)));
+        header->global_sigma_price = sqrt(max(0.0, (total_sq_prc / 50000.0) - pow(total_sum_prc / 50000.0, 2)));
+
         if (header->global_sigma_subset < 1e-6f) header->global_sigma_subset = 1.0f;
-        if (header->global_sigma_range < 1e-6f) header->global_sigma_range = 1.0f;
-        printf("Sigma Subset: %.4f and Sigma Range: %.4f\n",header->global_sigma_subset, header->global_sigma_range);
+        if (header->global_sigma_price < 1e-6f) header->global_sigma_price = 1.0f;
+        
+        header->inv_sigma_subset = 1.0f / header->global_sigma_subset;
+        header->inv_sigma_price = 1.0f / header->global_sigma_price;
     }
 
-    pair<vector<NitroCandidate>, vector<int>> greedy_search(const float* q_vec, uint64_t q_bit, float q_min, float q_max, int L, vector<uint8_t>& visited) {
+    void greedy_search_build(int start_node, const float* q_vec, const int32_t* q_cats, float q_price, int L1,int L2,int L3,int L4, ThreadWorkspace& ws) {
+        ws.reset(); 
+        
+        float start_vdist = l2_distance(nodes[start_node].vector_data, q_vec);
+        float p_cat = get_cat_penalty(nodes[start_node].categories, q_cats);
+        float p_rng = get_rng_penalty(nodes[start_node].price, q_price);
+        float p_jnt =p_cat + p_rng;
+        
+        // Seed all 4 lanes
+        ws.mh_sp.push({0.0f, start_vdist, start_node}); ws.tl_sp.push({0.0f, start_vdist, start_node});
+        ws.mh_cat.push({p_cat, start_vdist, start_node}); ws.tl_cat.push({p_cat, start_vdist, start_node});
+        ws.mh_rng.push({p_rng, start_vdist, start_node}); ws.tl_rng.push({p_rng, start_vdist, start_node});
+        ws.mh_jnt.push({p_jnt, start_vdist, start_node}); ws.tl_jnt.push({p_jnt, start_vdist, start_node});
+        
+        ws.visited[start_node] = ws.query_id;
+        ws.all_visited.push_back(start_node);
+        
+        while(true) {
+            bool active = false;
+            int curr_nodes[4] = {-1, -1, -1, -1};
+            
+            // Pop the best candidate from each of the 4 independent lanes
+            if(!ws.mh_sp.empty() && !(ws.mh_sp.top() > ws.tl_sp.top())) { curr_nodes[0] = ws.mh_sp.top().id; ws.mh_sp.pop(); active = true; }
+            if(!ws.mh_cat.empty() && !(ws.mh_cat.top() > ws.tl_cat.top())) { curr_nodes[1] = ws.mh_cat.top().id; ws.mh_cat.pop(); active = true; }
+            if(!ws.mh_rng.empty() && !(ws.mh_rng.top() > ws.tl_rng.top())) { curr_nodes[2] = ws.mh_rng.top().id; ws.mh_rng.pop(); active = true; }
+            if(!ws.mh_jnt.empty() && !(ws.mh_jnt.top() > ws.tl_jnt.top())) { curr_nodes[3] = ws.mh_jnt.top().id; ws.mh_jnt.pop(); active = true; }
+            
+            if (!active) break; // All 4 lanes have reached their local minima!
+            
+            for(int m = 0; m < 4; m++) {
+                if (curr_nodes[m] == -1) continue;
+                
+                const auto& curr_node = nodes[curr_nodes[m]];
+                for(int i = 0; i < curr_node.num_neighbours; i++){
+                    if (i + 2 < curr_node.num_neighbours) __builtin_prefetch(&nodes[curr_node.neighbours[i+2]], 0, 3);
+                    
+                    int neighbor = curr_node.neighbours[i];
+                    if(ws.visited[neighbor] == ws.query_id) continue;
+                    ws.visited[neighbor] = ws.query_id;
+                    ws.all_visited.push_back(neighbor); 
+                    
+                    float p_cat = get_cat_penalty(nodes[neighbor].categories, q_cats);
+                    float p_rng = get_rng_penalty(nodes[neighbor].price, q_price);
+                    float p_jnt = p_cat + p_rng;
+                    
+                    __builtin_prefetch(&nodes[neighbor].vector_data[0], 0, 3);
+                    float v_dist = l2_distance(nodes[neighbor].vector_data, q_vec); 
+
+                    NitroCandidate c_sp = {0.0f, v_dist, neighbor};
+                    if(ws.tl_sp.size() < (size_t)L1 || ws.tl_sp.top() > c_sp){
+                        ws.mh_sp.push(c_sp); ws.tl_sp.push(c_sp);
+                        if(ws.tl_sp.size() > (size_t)L1) ws.tl_sp.pop();
+                    }
+                    
+                    NitroCandidate c_cat = {p_cat, v_dist, neighbor};
+                    if(ws.tl_cat.size() < (size_t)L2 || ws.tl_cat.top() > c_cat){
+                        ws.mh_cat.push(c_cat); ws.tl_cat.push(c_cat);
+                        if(ws.tl_cat.size() > (size_t)L2) ws.tl_cat.pop();
+                    }
+                    
+                    NitroCandidate c_rng = {p_rng, v_dist, neighbor};
+                    if(ws.tl_rng.size() < (size_t)L3 || ws.tl_rng.top() > c_rng){
+                        ws.mh_rng.push(c_rng); ws.tl_rng.push(c_rng);
+                        if(ws.tl_rng.size() > (size_t)L3) ws.tl_rng.pop();
+                    }
+                    
+                    NitroCandidate c_jnt = {p_jnt, v_dist, neighbor};
+                    if(ws.tl_jnt.size() < (size_t)L4 || ws.tl_jnt.top() > c_jnt){
+                        ws.mh_jnt.push(c_jnt); ws.tl_jnt.push(c_jnt);
+                        if(ws.tl_jnt.size() > (size_t)L4) ws.tl_jnt.pop();
+                    }
+                }
+            }
+        }
+    }
+
+    pair<vector<NitroCandidate>, vector<int>> greedy_search_query(const float* q_vec, const int32_t* q_cats, const float* q_rng, int L, vector<uint32_t>& visited, uint32_t& query_id) {
+        query_id++; 
         priority_queue<NitroCandidate, vector<NitroCandidate>, greater<NitroCandidate>> min_heap;
         priority_queue<NitroCandidate> top_L;
         vector<int> all_visited;
+        
         int start_node = header->global_medoid_id;
         float start_vdist = l2_distance(nodes[start_node].vector_data, q_vec);
-        float start_pen = get_query_penalty(nodes[start_node].bitmap, nodes[start_node].numeric_attr, q_bit, q_min, q_max);
-        NitroCandidate start_cand = {start_pen, start_vdist, start_node};
+        float start_pen = get_query_penalty(nodes[start_node].categories, nodes[start_node].price, q_cats, q_rng);
         
+        NitroCandidate start_cand = {start_pen, start_vdist, start_node};
         min_heap.push(start_cand);
         top_L.push(start_cand);
-        visited[start_node] = 1;
+        visited[start_node] = query_id;
         all_visited.push_back(start_node);
         
         while(!min_heap.empty()){
             NitroCandidate curr = min_heap.top(); 
             min_heap.pop();
-            if(top_L.size()==(size_t)L && curr > top_L.top()) { break;}
-            for(int i = 0; i < nodes[curr.id].num_neighbours; i++){
-                int neighbor = nodes[curr.id].neighbours[i];
-                if(visited[neighbor] == 1) continue;
-                visited[neighbor] = 1;
+            if(top_L.size() == (size_t)L && curr > top_L.top()) break;
+            
+            const auto& curr_node = nodes[curr.id];
+            for(int i = 0; i < curr_node.num_neighbours; i++){
+                if (i + 2 < curr_node.num_neighbours) __builtin_prefetch(&nodes[curr_node.neighbours[i+2]].categories[0], 0, 3);
+
+                int neighbor = curr_node.neighbours[i];
+                if(visited[neighbor] == query_id) continue;
+                visited[neighbor] = query_id;
                 all_visited.push_back(neighbor);
-                if(i + 1 < nodes[curr.id].num_neighbours){
-                    __builtin_prefetch(&nodes[nodes[curr.id].neighbours[i+1]], 0, 3);
-                }
+                
+                float pen = get_query_penalty(nodes[neighbor].categories, nodes[neighbor].price, q_cats, q_rng);
+                if (top_L.size() == (size_t)L && (pen - top_L.top().penalty > 1e-2f)) continue; 
+                
+                __builtin_prefetch(&nodes[neighbor].vector_data[0], 0, 3);
                 float v_dist = l2_distance(nodes[neighbor].vector_data, q_vec);
-                float pen = get_query_penalty(nodes[neighbor].bitmap, nodes[neighbor].numeric_attr, q_bit, q_min, q_max);
                 NitroCandidate n_cand = {pen, v_dist, neighbor};
+                
                 if(top_L.size() < (size_t)L || top_L.top() > n_cand){
-                    min_heap.push(n_cand);
-                    top_L.push(n_cand);
-                    if(top_L.size() > (size_t)L) { top_L.pop(); }
+                    min_heap.push(n_cand); top_L.push(n_cand);
+                    if(top_L.size() > (size_t)L) top_L.pop();
                 }
             }
         }
-        
         vector<NitroCandidate> results;
-        while(!top_L.empty()){
-            results.push_back(top_L.top());
-            top_L.pop();
-        }
+        while(!top_L.empty()){ results.push_back(top_L.top()); top_L.pop(); }
         reverse(results.begin(), results.end()); 
-        for(int v : all_visited) visited[v] = 0;
-        
         return {results, all_visited};
     }
 
     void robust_prune(int p, vector<int>& V, float alpha, int R) {
-        int budget_SEMANTIC = (R * 5) / 8;  
-        int budget_VECTOR = R - budget_SEMANTIC; 
+        int budget_CAT = 21;
+        int budget_RNG = 21;  
+        int budget_VECTOR = 21; 
+        int budget_JOINT = R - budget_CAT - budget_RNG - budget_VECTOR; // 37
         
-        vector<int> candidate_set;
-        candidate_set.reserve(V.size() + nodes[p].num_neighbours);
-        for(int v : V) { if(v != p) candidate_set.push_back(v); }
-        for(int i = 0; i < nodes[p].num_neighbours; i++){
-            if(nodes[p].neighbours[i] != p) candidate_set.push_back(nodes[p].neighbours[i]);
-        }
+        vector<int> candidate_set = V;
+        for(int i = 0; i < nodes[p].num_neighbours; i++) candidate_set.push_back(nodes[p].neighbours[i]);
         sort(candidate_set.begin(), candidate_set.end());
         candidate_set.erase(unique(candidate_set.begin(), candidate_set.end()), candidate_set.end());
 
         vector<int> final_neighbours;
         final_neighbours.reserve(R);
-        vector<NitroCandidate> semantic_cands;
-        for(int v : candidate_set){
-            float p_v_pen = get_node_penalty(nodes[p].bitmap, nodes[p].numeric_attr, nodes[v].bitmap, nodes[v].numeric_attr);
-            float p_v_dist = l2_distance(nodes[p].vector_data, nodes[v].vector_data);
-            semantic_cands.push_back({p_v_pen, p_v_dist, v});
+        float alpha_sq = alpha * alpha;
+
+        vector<float> precomputed_vdist(candidate_set.size(), 0.0f);
+        for(size_t idx = 0; idx < candidate_set.size(); idx++) {
+            if(candidate_set[idx] == p) continue;
+            precomputed_vdist[idx] = l2_distance(nodes[p].vector_data, nodes[candidate_set[idx]].vector_data);
         }
-        sort(semantic_cands.begin(), semantic_cands.end());
+        
+        int budgets[4] = {budget_JOINT, budget_CAT, budget_RNG, budget_VECTOR};
+        int modes[4] = {3, 1, 2, 0}; 
 
-        vector<int> semantic_edges;
-        for(auto& curr : semantic_cands) {
-            if(semantic_edges.size() == (size_t)budget_SEMANTIC) break;
+        for (int m_idx = 0; m_idx < 4; m_idx++) {
+            int current_mode = modes[m_idx];
+            int budget = budgets[m_idx];
+            if (budget <= 0) continue;
 
-            bool keep = true;
-            for(int v : semantic_edges) {
-                float v_curr_pen = get_node_penalty(nodes[v].bitmap, nodes[v].numeric_attr, nodes[curr.id].bitmap, nodes[curr.id].numeric_attr);
-                float v_curr_dist = l2_distance(nodes[v].vector_data, nodes[curr.id].vector_data);
+            vector<NitroCandidate> cands;
+            for(size_t idx = 0; idx < candidate_set.size(); idx++) {
+                int v = candidate_set[idx];
+                if(v == p) continue;
                 
-                if (v_curr_pen <= curr.penalty && v_curr_dist <= alpha * alpha * curr.v_dist) {
-                    keep = false; break;
+                float pen = 0.0f;
+                if (current_mode == 0) pen = 0.0f;
+                else if (current_mode == 1) pen = get_cat_penalty(nodes[p].categories, nodes[v].categories);
+                else if (current_mode == 2) pen = get_rng_penalty(nodes[p].price, nodes[v].price);
+                else pen = get_cat_penalty(nodes[p].categories, nodes[v].categories) + get_rng_penalty(nodes[p].price, nodes[v].price);
+                
+                cands.push_back({pen, precomputed_vdist[idx], v});
+            }
+            sort(cands.begin(), cands.end());
+            
+            vector<int> lane_edges;
+            for(auto& curr : cands) {
+                if(lane_edges.size() == (size_t)budget) break;            
+                if(find(final_neighbours.begin(), final_neighbours.end(), curr.id) != final_neighbours.end()) continue;
+                
+                bool keep = true;
+                float limit = alpha_sq * curr.v_dist;
+                for(int v : lane_edges) {
+                    float v_to_curr_pen = 0.0f;
+                    if (current_mode == 1) v_to_curr_pen = get_cat_penalty(nodes[v].categories, nodes[curr.id].categories);
+                    else if (current_mode == 2) v_to_curr_pen = get_rng_penalty(nodes[v].price, nodes[curr.id].price);
+                    else if (current_mode == 3) v_to_curr_pen = get_cat_penalty(nodes[v].categories, nodes[curr.id].categories) + get_rng_penalty(nodes[v].price, nodes[curr.id].price);
+
+                    if (v_to_curr_pen <= curr.penalty && l2_distance(nodes[v].vector_data, nodes[curr.id].vector_data) <= limit) {
+                        keep = false; break;
+                    }
                 }
-            }
-            if(keep) {
-                semantic_edges.push_back(curr.id);
-                final_neighbours.push_back(curr.id);
+                if(keep) { lane_edges.push_back(curr.id); final_neighbours.push_back(curr.id); }
             }
         }
-
-        vector<NitroCandidate> vector_cands;
-        for(int v : candidate_set){
-            float p_v_dist = l2_distance(nodes[p].vector_data, nodes[v].vector_data);
-            vector_cands.push_back({0.0f, p_v_dist, v}); 
-        }
-        sort(vector_cands.begin(), vector_cands.end(), [](const NitroCandidate& a, const NitroCandidate& b) {
-            return a.v_dist < b.v_dist;
-        });
-
-        vector<int> vector_edges;
-        for(auto& curr : vector_cands) {
-            if(vector_edges.size() == (size_t)budget_VECTOR) break;            
-            if(find(final_neighbours.begin(), final_neighbours.end(), curr.id) != final_neighbours.end()) {
-                continue;
-            }
-
-            bool keep = true;
-            for(int v : vector_edges) {
-                float v_curr_dist = l2_distance(nodes[v].vector_data, nodes[curr.id].vector_data);
-                if (v_curr_dist <= alpha * alpha * curr.v_dist) {
-                    keep = false; break;
-                }
-            }
-            if(keep) {
-                vector_edges.push_back(curr.id);
-                final_neighbours.push_back(curr.id);
-            }
-        }
-        for(int i = 0; i < final_neighbours.size() && i < R; i++){
-            nodes[p].neighbours[i] = final_neighbours[i];
-        }
+        
         nodes[p].num_neighbours = min((int)final_neighbours.size(), R);
+        for(int i = 0; i < nodes[p].num_neighbours; i++) nodes[p].neighbours[i] = final_neighbours[i];
     }
 
     void build_index(float alpha) {
         size_t n = header->num_nodes;
-        int L_build = 150; 
-
         PaddedLock* node_locks = new PaddedLock[n];
         for(size_t i = 0; i < n; i++) omp_init_lock(&node_locks[i].lock);
 
-        vector<int> insertion_order(n);
-        for(size_t i=0; i<n; i++) insertion_order[i] = i;
-        mt19937 rng(42);
-        shuffle(insertion_order.begin(), insertion_order.end(), rng);
+        vector<int> order(n); iota(order.begin(), order.end(), 0);
+        mt19937 rng(42); shuffle(order.begin(), order.end(), rng);
+
         for(float curr_alpha : {1.0f, alpha}) {
-            cout << "[NitroRAG] Building multiplexed graph pass. Alpha: " << curr_alpha << endl;
+            cout << "Multiplexed graph pass (Alpha: " << curr_alpha << ") " << flush;
+            int build_L = (curr_alpha == 1.0f) ? 40 : 60;
+
             #pragma omp parallel
             {
-                vector<uint8_t> local_visited(n, 0);
+                ThreadWorkspace ws(n); 
+
                 #pragma omp for schedule(dynamic, 128)
                 for(size_t iter = 0; iter < n; iter++){
-                    int i = insertion_order[iter];
-                    auto curr = greedy_search(nodes[i].vector_data, nodes[i].bitmap, nodes[i].numeric_attr, nodes[i].numeric_attr, L_build, local_visited);
+                    int i = order[iter];
+                    
+                    greedy_search_build(header->global_medoid_id, nodes[i].vector_data, nodes[i].categories, nodes[i].price, build_L,build_L,0.75*build_L,1.5*build_L,ws);
 
                     omp_set_lock(&node_locks[i].lock);
-                    robust_prune(i, curr.second, curr_alpha, header->max_degree);
-                    
-                    vector<int> current_neighbours(nodes[i].num_neighbours);
-                    for(int j = 0; j < nodes[i].num_neighbours; j++){
-                        current_neighbours[j] = nodes[i].neighbours[j];
-                    }
+                    robust_prune(i, ws.all_visited, curr_alpha, header->max_degree);
+                    vector<int> c_neigh(nodes[i].neighbours, nodes[i].neighbours + nodes[i].num_neighbours);
                     omp_unset_lock(&node_locks[i].lock); 
                     
-                    for(int neighbour : current_neighbours){
-                        omp_set_lock(&node_locks[neighbour].lock);
-                        bool already_neighbour = false;
-                        for(int k = 0; k < nodes[neighbour].num_neighbours; k++){
-                            if(nodes[neighbour].neighbours[k] == i) { already_neighbour = true; break; }
-                        }
-                        
-                        if(!already_neighbour){
-                            if(nodes[neighbour].num_neighbours < header->max_degree){
-                                int count = nodes[neighbour].num_neighbours;
-                                nodes[neighbour].neighbours[count] = i;
-                                nodes[neighbour].num_neighbours = count + 1; 
+                    for(int neighbor : c_neigh){
+                        omp_set_lock(&node_locks[neighbor].lock);
+                        bool exists = false;
+                        for(int k=0; k<nodes[neighbor].num_neighbours; k++) if(nodes[neighbor].neighbours[k] == i) exists = true;
+                        if(!exists){
+                            if(nodes[neighbor].num_neighbours < header->max_degree){
+                                nodes[neighbor].neighbours[nodes[neighbor].num_neighbours++] = i;
                             } else {
-                                vector<int> neighbour_candidates;
-                                neighbour_candidates.push_back(i);
-                                robust_prune(neighbour, neighbour_candidates, curr_alpha, header->max_degree);
+                                vector<int> cands = {i};
+                                robust_prune(neighbor, cands, curr_alpha, header->max_degree);
                             }
                         }
-                        omp_unset_lock(&node_locks[neighbour].lock);
+                        omp_unset_lock(&node_locks[neighbor].lock);
                     }
                 }
             }
+            cout << "...Done!" << endl;
         }
         for(size_t i = 0; i < n; i++) omp_destroy_lock(&node_locks[i].lock);
         delete[] node_locks;
-        cout << "[NitroRAG] Index Build Completed Successfully." << endl;
     }
-
 
     NitroRAG_Vamana(string filename, size_t n, int medoid){
-        fd = open(filename.c_str(), O_RDWR | O_CREAT, 0644);
-        if(fd < 0) { cerr << "Failed to open " << filename << endl; exit(1); }
+        fd = open(filename.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+        if(fd < 0) { cerr << "Failed to open index file." << endl; exit(1); }
         total_filesize = sizeof(Nitro_IndexHeader) + (n * sizeof(Nitro_DiskNode<n_DIMS, max_degree>));
-        if(ftruncate(fd, total_filesize) < 0) { cerr << "ftruncate failed" << endl; exit(1); }
+        if(ftruncate(fd, total_filesize) != 0) { perror("ftruncate failed"); exit(1); }
         mapped_data = mmap(nullptr, total_filesize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        if(mapped_data == MAP_FAILED) { cerr << "mmap failed" << endl; exit(1); }
-        
         madvise(mapped_data, total_filesize, MADV_RANDOM);
-        
         header = static_cast<Nitro_IndexHeader*>(mapped_data);
         nodes = reinterpret_cast<Nitro_DiskNode<n_DIMS, max_degree>*>(static_cast<char*>(mapped_data) + sizeof(Nitro_IndexHeader));
-        
-        header->num_nodes = n;
-        header->max_degree = max_degree;
-        header->dimensions = n_DIMS;
-        header->global_medoid_id = medoid; 
+        header->num_nodes = n; header->max_degree = max_degree; header->dimensions = n_DIMS; header->global_medoid_id = medoid; 
     }
-
     ~NitroRAG_Vamana(){
-        msync(mapped_data, total_filesize, MS_SYNC);
-        munmap(mapped_data, total_filesize);
-        close(fd);
-    }
-};
-vector<float> load_fvecs(const string& filename, int& num_vectors, int& dim) {
-    ifstream in(filename, ios::binary);
-    if (!in.is_open()) {
-        cerr << "Error: Cannot open " << filename << endl;
-        exit(1);
-    }
-    in.read((char*)&dim, sizeof(int));
-    in.seekg(0, ios::end);
-    size_t file_size = in.tellg();
-    num_vectors = file_size / ((dim + 1) * 4);
-    
-    vector<float> data(num_vectors * dim);
-    in.seekg(0, ios::beg);
-    for (int i = 0; i < num_vectors; i++) {
-        in.ignore(4);
-        in.read((char*)(data.data() + i * dim), dim * sizeof(float));
-    }
-    in.close();
-    return data;
-}
-float calc_l2_dist(const float* a, const float* b, int dim) {
-    float dist = 0.0f;
-    for(int i = 0; i < dim; i++) {
-        float diff = a[i] - b[i];
-        dist += diff * diff;
-    }
-    return dist;
-}
-
-struct QueryFilter {
-    uint64_t subset_mask;
-    float range_min;
-    float range_max;
+         msync(mapped_data, total_filesize, MS_SYNC); munmap(mapped_data, total_filesize); close(fd);
+         }
 };
 
+auto safe_fread = [](void* ptr, size_t size, size_t count, FILE* stream, const string& name) {
+    size_t read_count = fread(ptr, size, count, stream);
+    if (read_count != count) { cerr << "Error reading file: " << name << endl; exit(1); }
+};
 
-// ===========================================================================
-// MAIN BENCHMARK
-// ===========================================================================
+double get_percentile(vector<double>& v, double p) {
+    if(v.empty()) return 0.0;
+    vector<double> copy = v;
+    sort(copy.begin(), copy.end());
+    int idx = (int)(p * copy.size());
+    return copy[min(idx, (int)copy.size() - 1)];
+}
+
 int main() {
-    cout << "\n=======================================================================" << endl;
-    cout << "  VECTOR DB BENCHMARK: STD vs. FILTERED vs. NITRORAG      " << endl;
-    cout << "=======================================================================\n" << endl;
+    cout << "\n=======================================================" << endl;
+    cout << "   NitroRAG: 4-WAY LANE INDEX BUILD & FINE SWEEP BENCHMARKING     " << endl;
+    cout << "=======================================================\n" << endl;
 
-    int num_vectors, n_DIMS, num_queries, query_dims;
-    cout << "[1/8] Loading SIFT1M Base Data & Queries..." << endl;
-    vector<float> raw_data = load_fvecs("sift/sift_base.fvecs", num_vectors, n_DIMS);
-    vector<float> queries = load_fvecs("sift/sift_query.fvecs", num_queries, query_dims);
-    if (n_DIMS != 128) { cerr << "Error: n_DIMS must be 128" << endl; exit(1); }
+    const int num_vectors = 1000000;
+    const int n_DIMS = 96;
 
-    // THE ABLATION STUDY: RUN ONCE CORRELATED, ONCE UNCORRELATED
-    for (bool IS_CORRELATED : {true, false}) {
-        cout << "\n\n#######################################################################" << endl;
-        cout << ">>> EXPERIMENT PHASE: LABELS SPATIALLY CORRELATED = " << (IS_CORRELATED ? "TRUE" : "FALSE") << endl;
-        cout << "#######################################################################\n" << endl;
+    // ---------------------------------------------------------
+    // PHASE 1: Building INDEX
+    // ---------------------------------------------------------
+    cout << "1. Loading Base Vectors, Categories, and Prices..." << endl;
+    vector<float> base_vectors(num_vectors * n_DIMS);
+    FILE* f_vec = fopen("cpp_base_vectors.bin", "rb");
+    if(!f_vec) { cerr << "Failed to open cpp_base_vectors.bin" << endl; exit(1); }
+    safe_fread(base_vectors.data(), sizeof(float), num_vectors * n_DIMS, f_vec, "cpp_base_vectors.bin");
+    fclose(f_vec);
 
-        cout << "[2/8] Assigning Attributes and Finding Global Medoid" << endl;
-        vector<double> mean_vec(n_DIMS, 0.0);
-        for (int i = 0; i < num_vectors; i++) 
-            for (int d = 0; d < n_DIMS; d++) mean_vec[d] += raw_data[i * n_DIMS + d];
-        for (int d = 0; d < n_DIMS; d++) mean_vec[d] /= num_vectors;
+    vector<int16_t> base_payloads_raw(num_vectors * 7);
+    FILE* f_pl = fopen("cpp_base_payloads.bin", "rb");
+    if(!f_pl) { cerr << "Failed to open cpp_base_payloads.bin" << endl; exit(1); }
+    safe_fread(base_payloads_raw.data(), sizeof(int16_t), num_vectors * 7, f_pl, "cpp_base_payloads.bin");
+    fclose(f_pl);
 
-        int global_medoid_id = -1;
-        float min_dist_to_mean = 1e30f;
+    vector<float> base_prices(num_vectors);
+    FILE* f_pr = fopen("cpp_base_prices.bin", "rb");
+    if(!f_pr) { cerr << "Failed to open cpp_base_prices.bin" << endl; exit(1); }
+    safe_fread(base_prices.data(), sizeof(float), num_vectors, f_pr, "cpp_base_prices.bin");
+    fclose(f_pr);
+
+    cout << "2. Finding Medoid..." << endl;
+    vector<double> mean_vec(n_DIMS, 0.0);
+    for (int i = 0; i < num_vectors; i++) {
+        for (int d = 0; d < n_DIMS; d++) {
+            mean_vec[d] += base_vectors[i * n_DIMS + d];
+        }
+    }
+    for (int d = 0; d < n_DIMS; d++) mean_vec[d] /= num_vectors;
+
+    int global_medoid_id = 0; 
+    float min_d = 1e30f;
+    for (int i = 0; i < num_vectors; i++) {
+        float d = 0;
+        for (int k = 0; k < n_DIMS; k++) {
+            float diff = base_vectors[i * n_DIMS + k] - mean_vec[k];
+            d += diff * diff;
+        }
+        if (d < min_d) { min_d = d; global_medoid_id = i; }
+    }
+
+    cout << "3. Building NitroRAG JAG Index (R=100)..." << endl;
+ 
+    NitroRAG_Vamana<96, 100> nitro_index("nitro_boundary_bench.bin", num_vectors, global_medoid_id);
+    
+    #pragma omp parallel for
+    for(int i = 0; i < num_vectors; i++) {
+        for(int d = 0; d < n_DIMS; d++) {
+            nitro_index.nodes[i].vector_data[d] = base_vectors[i * n_DIMS + d];
+        }
+        for(int c = 0; c < 7; c++) {
+            nitro_index.nodes[i].categories[c] = base_payloads_raw[i * 7 + c];
+        }
+        nitro_index.nodes[i].categories[7] = 0; 
+        nitro_index.nodes[i].price = base_prices[i];
+        nitro_index.nodes[i].num_neighbours = 0;
+    }
+    
+    nitro_index.compute_global_statistics();
+    
+    auto start_n = chrono::steady_clock::now();
+    nitro_index.build_index(1.2f);
+    cout << "-> Build Time: " << chrono::duration<double>(chrono::steady_clock::now() - start_n).count() << "s\n\n";
+
+    // ---------------------------------------------------------
+    // PHASE 2: BENCHMARKING  SWEEP
+    // ---------------------------------------------------------
+    cout << "4. Running Fine-Grained Selectivity Sweep..." << endl;
+
+    vector<int> N_targets = {45000, 20000, 10000, 5000, 2000, 1000, 500, 200, 100, 50, 20};
+    vector<int> L_values = {64, 128, 256, 512, 1024}; // L values expanded to 1024
+    const int GT_K = 10;
+
+    printf("\n%-10s | %-8s | %-4s | %-8s | %-8s | %-8s\n", "Docs (N)", "Sel %", "L", "Recall", "Avg (ms)", "p50 (ms)");
+    cout << string(65, '-') << endl;
+
+    omp_set_num_threads(1); 
+
+    // Load queries
+    vector<float> queries;
+    FILE* fq = fopen("cpp_mixed_queries.bin", "rb"); 
+    if(!fq) { cerr << "Could not find cpp_mixed_queries.bin!" << endl; exit(1); }
+    fseek(fq, 0, SEEK_END); size_t q_count = ftell(fq) / (n_DIMS * sizeof(float)); fseek(fq, 0, SEEK_SET);
+    queries.resize(q_count * n_DIMS); 
+    safe_fread(queries.data(), sizeof(float), queries.size(), fq, "cpp_mixed_queries.bin"); 
+    fclose(fq);
+
+    for(int N : N_targets) {
+        string w = "Sweep_" + to_string(N);
+        float sel_pct = (N / 1000000.0f) * 100.0f;
+        char sel_str[16];
+        snprintf(sel_str, sizeof(sel_str), "%.3f%%", sel_pct);
         
-        vector<uint64_t> document_labels(num_vectors, 0);
-        vector<float> document_ranges(num_vectors, 0.0f);
+        vector<int16_t> temp_filters_cat(q_count * 7);
+        FILE* fc = fopen(("cpp_" + w + "_cat.bin").c_str(), "rb");
+        safe_fread(temp_filters_cat.data(), sizeof(int16_t), temp_filters_cat.size(), fc, w + "_cat"); 
+        fclose(fc);
+
+        vector<PaddedQueryCats> filters_cat(q_count);
+        for(size_t q = 0; q < q_count; q++) {
+            for(int i = 0; i < 7; i++) filters_cat[q].cats[i] = temp_filters_cat[q * 7 + i];
+            filters_cat[q].cats[7] = -1; // Wildcard
+        }
+
+        vector<float> filters_rng(q_count * 4); 
+        FILE* fr = fopen(("cpp_" + w + "_rng.bin").c_str(), "rb");
+        safe_fread(filters_rng.data(), sizeof(float), filters_rng.size(), fr, w + "_rng"); 
+        fclose(fr);
         
-        int ACTIVE_LABELS = 32;
-        vector<int> label_centers(ACTIVE_LABELS);
-        mt19937 rng(42 + (IS_CORRELATED ? 1 : 0));
-        uniform_int_distribution<int> dist_nodes(0, num_vectors - 1);
-        uniform_real_distribution<float> dist_range(0.0f, 1000.0f); 
+        vector<int> gt(q_count * GT_K);
+        FILE* fgt = fopen(("cpp_" + w + "_gt.bin").c_str(), "rb");
+        safe_fread(gt.data(), sizeof(int), gt.size(), fgt, w + "_gt"); 
+        fclose(fgt);
 
-        for(int i = 0; i < ACTIVE_LABELS; i++) label_centers[i] = dist_nodes(rng);
-
-        #pragma omp parallel for
-        for (int i = 0; i < num_vectors; i++) {
-            float dist_to_mean = 0.0f;
-            for (int k = 0; k < n_DIMS; k++) {
-                float diff = raw_data[i * n_DIMS + k] - mean_vec[k];
-                dist_to_mean += diff * diff;
-            }
-            #pragma omp critical
-            {
-                if (dist_to_mean < min_dist_to_mean) { min_dist_to_mean = dist_to_mean; global_medoid_id = i; }
-            }
-            int best_label = 0;
-            if (IS_CORRELATED) {
-                float best_dist = 1e30f; 
-                for (int l = 0; l < ACTIVE_LABELS; l++) {
-                    float d = 0;
-                    for(int k = 0; k < n_DIMS; k++) {
-                        float diff = raw_data[i * n_DIMS + k] - raw_data[label_centers[l] * n_DIMS + k];
-                        d += diff * diff;
-                    }
-                    if (d < best_dist) { best_dist = d; best_label = l; }
-                }
-            } else {
-                best_label = dist_nodes(rng) % ACTIVE_LABELS;
-            }
+        for(int L : L_values) {
+            double total_recall = 0;
+            vector<double> latencies;
+            latencies.reserve(q_count);
             
-            document_labels[i] = (1ULL << best_label);
+            vector<uint32_t> vis(num_vectors, 0);
+            uint32_t q_id = 0;
 
-            uniform_real_distribution<float> prob(0.0f, 1.0f);
-            if(prob(rng) < 0.10f) document_labels[i] |= (1ULL << (dist_nodes(rng) % ACTIVE_LABELS));
-            if(prob(rng) < 0.10f) document_labels[i] |= (1ULL << (dist_nodes(rng) % ACTIVE_LABELS));
-            
-            document_ranges[i] = dist_range(rng);
-        }
-
-        cout << "[3/8] Generating Randomized Queries & Recall@10 Ground Truths..." << endl;
-        int NUM_TEST_QUERIES = 300;
-        int GT_K = 10;
-        float RANGE_WIDTH = 10.0f;
-
-        vector<QueryFilter> q_sub(NUM_TEST_QUERIES), q_rng(NUM_TEST_QUERIES), q_mix(NUM_TEST_QUERIES);
-        for(int q = 0; q < NUM_TEST_QUERIES; q++) {
-            q_sub[q].subset_mask = (1ULL << (dist_nodes(rng)%ACTIVE_LABELS)) | (1ULL << (dist_nodes(rng)%ACTIVE_LABELS));
-            float c_rng = dist_range(rng);
-            q_rng[q].range_min = c_rng - (RANGE_WIDTH / 2.0f);
-            q_rng[q].range_max = c_rng + (RANGE_WIDTH / 2.0f);
-            q_mix[q].subset_mask = (1ULL << (dist_nodes(rng)%ACTIVE_LABELS));
-            float c_mix = dist_range(rng);
-            q_mix[q].range_min = c_mix - (RANGE_WIDTH / 2.0f);
-            q_mix[q].range_max = c_mix + (RANGE_WIDTH / 2.0f);
-        }
-
-        vector<vector<int>> gt_subset(NUM_TEST_QUERIES), gt_range(NUM_TEST_QUERIES), gt_mixed(NUM_TEST_QUERIES);
-        long long total_valid_sub = 0, total_valid_rng = 0, total_valid_mix = 0;
-
-        #pragma omp parallel for reduction(+:total_valid_sub, total_valid_rng, total_valid_mix)
-        for (int q = 0; q < NUM_TEST_QUERIES; q++) {
-            vector<pair<float, int>> c_sub, c_rng, c_mix;
-            for (int i = 0; i < num_vectors; i++) {
-                float d = calc_l2_dist(&queries[q * n_DIMS], &raw_data[i * n_DIMS], n_DIMS);
-
-                if ((document_labels[i] & q_sub[q].subset_mask) == q_sub[q].subset_mask) c_sub.push_back({d, i});
-                if (document_ranges[i] >= q_rng[q].range_min && document_ranges[i] <= q_rng[q].range_max) c_rng.push_back({d, i});
-                if (((document_labels[i] & q_mix[q].subset_mask) == q_mix[q].subset_mask) && 
-                    (document_ranges[i] >= q_mix[q].range_min && document_ranges[i] <= q_mix[q].range_max)) {
-                    c_mix.push_back({d, i});
-                }
+            // Warmup loop (to prevent SSD page-fault artifacts in our latency metrics)
+            for(size_t q = 0; q < 20; q++) {
+                nitro_index.greedy_search_query(&queries[q * n_DIMS], filters_cat[q].cats, &filters_rng[q * 4], L, vis, q_id);
             }
-            sort(c_sub.begin(), c_sub.end()); sort(c_rng.begin(), c_rng.end()); sort(c_mix.begin(), c_mix.end());
 
-            for(int k = 0; k < min(GT_K, (int)c_sub.size()); k++) gt_subset[q].push_back(c_sub[k].second);
-            for(int k = 0; k < min(GT_K, (int)c_rng.size()); k++) gt_range[q].push_back(c_rng[k].second);
-            for(int k = 0; k < min(GT_K, (int)c_mix.size()); k++) gt_mixed[q].push_back(c_mix[k].second);
-
-            total_valid_sub += c_sub.size(); total_valid_rng += c_rng.size(); total_valid_mix += c_mix.size();
-        }
-        
-        float avg_sub = (float)total_valid_sub / NUM_TEST_QUERIES;
-        float avg_rng = (float)total_valid_rng / NUM_TEST_QUERIES;
-        float avg_mix = (float)total_valid_mix / NUM_TEST_QUERIES;
-
-        // ---------------- BUILD INDICES ----------------
-        cout << "\n[4/8] BUILDING STANDARD VAMANA INDEX" << endl;
-        VAMANA<128, 64> std_index(IS_CORRELATED ? "std_corr.bin" : "std_rand.bin", num_vectors);
-        std_index.load_data_and_get_medoid(raw_data.data()); 
-        std_index.initialize_random_graph(); 
-        auto start_s = chrono::high_resolution_clock::now();
-        std_index.build_index(1.2f);
-        cout << "Build Time: " << chrono::duration<double>(chrono::high_resolution_clock::now() - start_s).count() << "s\n";
-
-        cout << "\n[5/8] BUILDING FILTERED VAMANA INDEX" << endl;
-        Filtered_VAMANA<128, 64> filt_index(IS_CORRELATED ? "filt_corr.bin" : "filt_rand.bin", num_vectors);
-        filt_index.load_data_and_get_medoids(raw_data.data(), document_labels.data());
-        filt_index.initialize_filtered_random_graph(); 
-        auto start_f = chrono::high_resolution_clock::now();
-        filt_index.Filtered_build_index(1.2f);
-        cout << "Build Time: " << chrono::duration<double>(chrono::high_resolution_clock::now() - start_f).count() << "s\n";
-
-        cout << "\n[6/8] BUILDING NITRORAG (JAG) ENGINE" << endl;
-        NitroRAG_Vamana<128, 64> nitro_index(IS_CORRELATED ? "nitro_corr.bin" : "nitro_rand.bin", num_vectors, global_medoid_id);
-        #pragma omp parallel for
-        for(int i = 0; i < num_vectors; i++) {
-            for(int d = 0; d < n_DIMS; d++) nitro_index.nodes[i].vector_data[d] = raw_data[i * n_DIMS + d];
-            nitro_index.nodes[i].bitmap = document_labels[i];
-            nitro_index.nodes[i].numeric_attr = document_ranges[i];
-            nitro_index.nodes[i].num_neighbours = 0;
-        }
-        nitro_index.compute_global_statistics();
-        auto start_n = chrono::high_resolution_clock::now();
-        nitro_index.build_index(1.2f);
-        cout << "Build Time: " << chrono::duration<double>(chrono::high_resolution_clock::now() - start_n).count() << "s\n";
-
-    // -----------------------------------------------------------------------
-    // [7/8] RUNNING BENCHMARKS (RECALL@10)
-    // -----------------------------------------------------------------------
-    cout << "\n[7/8] RUNNING BENCHMARKS (RECALL@10)\n" << endl;
-    vector<int> L_values = {10, 20, 40, 70, 100, 200, 400};
-
-    auto run_benchmark = [&](string title, const vector<QueryFilter>& q_list, const vector<vector<int>>& gt_list, bool use_sub, bool use_rng, float avg_valid) {
-        cout << "=== " << title << " (Avg Valid Docs: " << avg_valid << " | Selectivity: " << fixed << setprecision(4) << (avg_valid * 100.0f / num_vectors) << "%) ===" << endl;
-        printf("%-8s | %-9s %-8s %-7s | %-9s %-8s %-7s | %-9s %-8s %-7s\n", 
-               "L_search", "Std R@10", "Lat(ms)", "Vis", "Filt R@10", "Lat(ms)", "Vis", "Nitro R@10", "Lat(ms)", "Vis");
-        cout << "-----------------------------------------------------------------------------------------------------------" << endl;
-        
-        for (int L_query : L_values) {
-            double r10_s = 0, r10_f = 0, r10_n = 0;
-            double lat_s = 0, lat_f = 0, lat_n = 0;
-            long long vis_s = 0, vis_f = 0, vis_n = 0;
-            int v_q_std = 0, v_q_filt = 0, v_q_nitro = 0;
-
-            #pragma omp parallel
-            {
-                vector<uint8_t> vis(num_vectors, 0);
+            // Timed Execution
+            for(size_t q = 0; q < q_count; q++) {
+                auto t1 = chrono::steady_clock::now();
+                auto rn = nitro_index.greedy_search_query(&queries[q * n_DIMS], filters_cat[q].cats, &filters_rng[q * 4], L, vis, q_id);
                 
-                #pragma omp for
-                for (int q = 0; q < NUM_TEST_QUERIES; q++) {
-                    int exp_k = min(GT_K, (int)gt_list[q].size());
-                    if (exp_k == 0) continue;
-
-                    // --- 1. STANDARD VAMANA ---
-                    auto ts1 = chrono::high_resolution_clock::now();
-                    auto rs = std_index.greedy_search(std_index.header->entry_point, &queries[q * n_DIMS], L_query, L_query, vis);
-                    int h_s = 0, ret_s = 0;
-                    for(auto& cand : rs.first) {
-                        bool p_sub = !use_sub || ((document_labels[cand.second] & q_list[q].subset_mask) == q_list[q].subset_mask);
-                        bool p_rng = !use_rng || (document_ranges[cand.second] >= q_list[q].range_min && document_ranges[cand.second] <= q_list[q].range_max);
-                        if(p_sub && p_rng) {
-                            if(find(gt_list[q].begin(), gt_list[q].end(), cand.second) != gt_list[q].end()) h_s++;
-                            if(++ret_s == GT_K) break;
+                int hits = 0, retrieved = 0;
+                for(auto& cand : rn.first) {
+                    if (cand.penalty <= 1e-5f) { 
+                        for(int k=0; k<GT_K; k++) {
+                            if(cand.id == gt[q * GT_K + k]) { hits++; break; }
                         }
-                    }
-                    auto ts2 = chrono::high_resolution_clock::now();
-
-                    // --- 2. FILTERED VAMANA ---
-                    int h_f = 0, ret_f = 0;
-                    size_t v_f_size = 0;
-                    double l_f = 0;
-                    if (use_sub) { 
-                        auto tf1 = chrono::high_resolution_clock::now();
-                        auto rf = filt_index.Filtered_greedy_search(filt_index.header->filter_medoids, &queries[q * n_DIMS], q_list[q].subset_mask, L_query, L_query, vis);
-                        for(auto& cand : rf.first) {
-                            bool p_rng = !use_rng || (document_ranges[cand.second] >= q_list[q].range_min && document_ranges[cand.second] <= q_list[q].range_max);
-                            if(p_rng) {
-                                if(find(gt_list[q].begin(), gt_list[q].end(), cand.second) != gt_list[q].end()) h_f++;
-                                if(++ret_f == GT_K) break;
-                            }
-                        }
-                        auto tf2 = chrono::high_resolution_clock::now();
-                        l_f = chrono::duration<double, std::milli>(tf2 - tf1).count();
-                        v_f_size = rf.second.size();
-                    }
-
-                    // --- 3. NITRORAG ---
-                    uint64_t q_bit = use_sub ? q_list[q].subset_mask : 0ULL;
-                    float q_min = use_rng ? q_list[q].range_min : -1e9f;
-                    float q_max = use_rng ? q_list[q].range_max : 1e9f;
-                    
-                    auto tn1 = chrono::high_resolution_clock::now();
-                    auto rn = nitro_index.greedy_search(&queries[q * n_DIMS], q_bit, q_min, q_max, L_query, vis);
-                    int h_n = 0, ret_n = 0;
-                    for(auto& cand : rn.first) {
-                        if (cand.penalty <= 1e-5f) {
-                            if(find(gt_list[q].begin(), gt_list[q].end(), cand.id) != gt_list[q].end()) h_n++;
-                            if(++ret_n == GT_K) break;
-                        }
-                    }
-                    auto tn2 = chrono::high_resolution_clock::now();
-
-                    // --- CRITICAL AGGREGATION ---
-                    #pragma omp critical
-                    {
-                        lat_s += chrono::duration<double, std::milli>(ts2 - ts1).count();
-                        r10_s += (double)h_s / exp_k;
-                        vis_s += rs.second.size();
-                        v_q_std++;
-
-                        if (use_sub) {
-                            lat_f += l_f;
-                            r10_f += (double)h_f / exp_k;
-                            vis_f += v_f_size;
-                            v_q_filt++;
-                        }
-
-                        lat_n += chrono::duration<double, std::milli>(tn2 - tn1).count();
-                        r10_n += (double)h_n / exp_k;
-                        vis_n += rn.second.size();
-                        v_q_nitro++;
+                        if(++retrieved == GT_K) break;
                     }
                 }
+                auto t2 = chrono::steady_clock::now();
+                
+                latencies.push_back(chrono::duration<double, std::milli>(t2 - t1).count());
+                total_recall += (double)hits / GT_K;
             }
 
-            // --- PRINTING RESULTS ---
-            if (v_q_nitro > 0) {
-                char filt_r10[32], filt_lat[32], filt_vis[32];
-                if (use_sub && v_q_filt > 0) {
-                    snprintf(filt_r10, sizeof(filt_r10), "%.2f%%", (r10_f / v_q_filt) * 100.0);
-                    snprintf(filt_lat, sizeof(filt_lat), "%.3f", lat_f / v_q_filt);
-                    snprintf(filt_vis, sizeof(filt_vis), "%lld", vis_f / v_q_filt);
-                } else {
-                    snprintf(filt_r10, sizeof(filt_r10), "N/A");
-                    snprintf(filt_lat, sizeof(filt_lat), "N/A");
-                    snprintf(filt_vis, sizeof(filt_vis), "N/A");
-                }
+            double avg_rec = (total_recall / q_count) * 100.0;
+            double p50 = get_percentile(latencies, 0.50);
+            double avg = std::accumulate(latencies.begin(), latencies.end(), 0.0) / latencies.size();
 
-                printf("%-8d | %-8.2f%% %-8.3f %-7lld | %-9s %-8s %-7s | %-8.2f%% %-8.3f %-7lld\n",
-                    L_query,
-                    (v_q_std > 0) ? (r10_s / v_q_std) * 100.0 : 0.0,
-                    (v_q_std > 0) ? (lat_s / v_q_std) : 0.0,
-                    (v_q_std > 0) ? (vis_s / v_q_std) : 0LL,
-                    filt_r10, filt_lat, filt_vis,
-                    (r10_n / v_q_nitro) * 100.0, (lat_n / v_q_nitro), (vis_n / v_q_nitro));
-            }
+            printf("%-10d | %-8s | %-4d | %-7.2f%% | %-8.3f | %-8.3f\n", N, sel_str, L, avg_rec, avg, p50);
         }
-        cout << endl;
-    };
-
-    run_benchmark("SUBSET FILTER ONLY", q_sub, gt_subset, true, false, avg_sub);
-    run_benchmark("RANGE FILTER ONLY", q_rng, gt_range, false, true, avg_rng);
-    run_benchmark("MIXED FILTER (SUBSET + RANGE)", q_mix, gt_mixed, true, true, avg_mix);
-} 
-
-cout << "\n[8/8] BENCHMARK COMPLETE." << endl;
-return 0;
+        cout << string(65, '-') << endl;
+    }
+    
+    return 0;
 }
