@@ -340,6 +340,8 @@ recall at 1.834 ms, compared with 45.44% recall at 3.490 ms for ACORN.
 The trade-off is explicit: **ACORN prioritizes recall; NitroRAG prioritizes
 low query-time work and predictable latency.**
 
+More details on Benchmarks, Architecture and Methodology is in `docs/ARCHITECTURE.md`
+
 This is the architectural trade-off investigated by the project, rather than
 a claim of general superiority over production vector databases.
 ---
