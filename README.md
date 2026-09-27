@@ -189,7 +189,7 @@ resource utilization while limiting head-of-line blocking.
 > Qdrant. The purpose is to study the behavior of different filtered-search
 > architectures under extreme selectivity.
 
-Qdrant full_scan_threshold locked to 32 KB to prevent brute-force exact-scan
+Qdrant full_scan_threshold locked to 10 KB to prevent brute-force exact-scan
 ### Fine-Grained Selectivity Sweep
 
 The table below reports representative points from the complete sweep.
