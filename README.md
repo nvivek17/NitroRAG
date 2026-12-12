@@ -1,467 +1,146 @@
 # NitroRAG
 
-### A C++17 Vector Search & CPU Inference Engine Built from First Principles
+**A C++17 Filtered Vector Search Engine (Threshold-JAG) & CPU Transformer Runtime**
 
-NitroRAG is a systems-engineering project exploring the interaction between
-approximate nearest-neighbor search, metadata filtering, CPU microarchitecture,
-and memory management.
+NitroRAG is a systems-engineering project studying two problems from first principles in C++17:
 
-The project consists of two tightly optimized components:
+1. **Filtered Vector Search (`Threshold-JAG`)** — a standalone, filter-agnostic graph index based on *Joint Attribute Graphs* (Xu et al., Feb 2026) designed to keep query latency and p99 low across single- and multi-predicate filters without falling back to expensive 2-hop query expansion.
+2. **CPU Transformer Runtime** — a lightweight x86 inference runtime implementing `Q8_0` AVX2 kernels, Paged KV-Cache, Radix Prefix Caching, and Continuous Batching.
 
-- **Filtered Vector Search Engine** — a custom graph-based ANN engine designed
-  for highly selective conjunctive queries.
-- **CPU Transformer Runtime** — a lightweight inference runtime exploring
-  quantization, paged KV-cache management, prefix caching, and continuous
-  batching.
-
-The primary research question behind the vector-search system is:
-
-> How can an ANN graph preserve navigability when metadata filters become so
-> selective that the valid portion of the graph becomes effectively fragmented?
+> Deep design decisions, build algorithms, and microarchitectural profiling live in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 ---
 
-## Why I Built This
+## 1. Filtered Vector Search Engine (Threshold-JAG)
 
-Modern LLM applications are composed of three major subsystems: retrieval, inference, and serving. Most educational projects focus on one of these independently (e.g., building a toy neural network or a basic vector search script). NitroRAG explores how these systems interact inside a unified architecture.
+### Core Architecture
+Instead of building separate indices per filter type or paying query-time 2-hop expansion costs, NitroRAG unifies a spatial proximity graph and multi-threshold attribute-aware subgraphs inside a single index (`64 Spatial + 92 JAG` unique edges per node):
 
-The goal was to study the interaction between retrieval, scheduling, memory management, and CPU execution under concurrent workloads. When integrated, specific hardware bottlenecks are exposed: cache inefficiencies during prefill, memory fragmentation under concurrent load, and graph routing degradation during multi-attribute searches.
-
-Modern vector databases must simultaneously optimize:
-
-- vector similarity search,
-- metadata filtering,
-- memory locality,
-- cache behavior,
-- branch prediction,
-- and tail latency.
-
-These concerns become particularly interesting under **highly selective
-conjunctive filters**, where only a tiny fraction of the dataset satisfies the
-query predicate.
-
-NitroRAG explores this problem from the hardware level upward rather than
-treating the ANN index as a black box.
-
-The implementation is written primarily in C++17 and uses explicit control over
-memory layout, SIMD execution, prefetching, allocation, and graph traversal.
-
----
-## System Architecture
-<p align="center">
-  <img src="assets/architecture.svg"
-       width="900">
-</p>
-
-
-# 1. Filtered Vector Search Engine
-
-## Joint Attribute Graph (JAG)
-
-NitroRAG implements a **4-way multiplexed Joint Attribute Graph** designed to
-maintain multiple complementary routing signals within a single graph.
-
-The four routing lanes capture:
-
-1. **Category similarity**
-2. **Range similarity**
-3. **Vector similarity**
-4. **Joint attribute/vector similarity**
-
-The graph uses a fixed degree budget distributed across these lanes rather than
-maintaining completely independent indexes for every metadata dimension.
-
-### Key design features
-
-#### 4-Way Lane Routing
-
-A degree budget of `R=100` is distributed across four specialized graph lanes.
-
-The goal is to preserve useful traversal paths when a conjunction of metadata
-predicates makes the valid search space extremely sparse.
-
-#### Continuous Attribute Routing
-
-Continuous attributes are incorporated into graph routing using global
-Z-score normalization.
-
-This provides a common scale between heterogeneous attribute differences and
-allows range constraints to influence traversal without converting continuous
-attributes into large discrete indexes.
-
-A semantic-tolerance tie-breaker is used when candidate routing scores are
-close.
-
-#### Allocation-Free Query Hot Path
-
-The query path avoids repeated heap allocation by using:
-
-- thread-local workspaces,
-- reusable candidate buffers,
-- `uint32_t` generation/tag arrays for visited-state tracking.
-
-Visited-state resets therefore avoid clearing the entire array between queries.
-
-#### Memory-Level Parallelism
-
-The search kernel explicitly separates memory access from arithmetic work.
-
-The implementation uses:
-
-- tiled `__builtin_prefetch` lookahead,
-- manually structured candidate processing,
-- cache-conscious metadata placement,
-- AVX2 vectorized distance/evaluation kernels.
-
-The objective is to increase outstanding memory operations while the CPU is
-performing distance and predicate calculations.
-
-#### AVX2 Metadata Evaluation
-
-Categorical attributes are packed into fixed-width integer arrays and evaluated
-using AVX2 comparison instructions.
-
-This allows multiple attribute predicates to be evaluated simultaneously
-instead of processing each field independently.
+- **Two-Graph Unified Topology (`512 B` Node):**
+  - **Graph 1 (`spatial_helper`, `R = 64`):** Pure spatial Vamana (`100%` attribute threshold).
+  - **Graph 2 (`JAG`, `R = 92`):** Disjoint from `spatial_helper` and deduplicated across modalities using the JAG *Line-8 occlusion rule* (Xu et al., Appendix D.3). Every filtered query traverses all `64 + 92` edges with zero subgraph masking or horizon truncation.
+- **Empirical Per-Node Quantile Thresholds (Zero Hardcoding):** Each node samples `500` random vectors at build time to compute its exact `{1%, 0%}` attribute-distance quantiles (JAG Section D.3), unifying high- and low-selectivity navigation in one graph.
+- **Single-Pass Incremental Build (JAG Algorithm 3):** Single `alpha = 1.2` pass with multi-modal warm vantage-point seeding, thread-local pruning scratchpads, and batched overflow pruning (`OV_LIM = 48`).
+- **Lossless Microarchitectural Optimizations (`0.00%` Recall Loss):**
+  - Per-vector **INT7 quantization** (`[0, 126]` avoiding signed 16-bit AVX2 `_mm256_maddubs_epi16` overflow) with exact FP32 norm split + **Cauchy-Schwarz quantization error-bound early exit** on final exact `FP32` top-10 reranking.
+  - **Huge-page SoA layout** (`128 B` `SQ8VecEntry` + `16 B` `FastMeta`) + **4-way unrolled AVX2 batch dot products**.
+  - **L2-resident `VisitedBitset`** (`625 KB` for 5M) + **L1-resident `FlatSearchPool`** + **Zero-Invalid-DC Phase 1/Phase 2** routing.
+  - **Hybrid Scan Fallback (`--scan_threshold`):** Optional SIMD slice scan for tiny subsets (analogous to Qdrant's `full_scan_threshold`), or `--scan_threshold 0` for 100% pure graph traversal.
 
 ---
 
-# 2. CPU Transformer Runtime
+## 2. Benchmark 1: 5M `Qdrant/FineWeb-10B` Official Structured Filters
 
-NitroRAG also contains a lightweight CPU inference runtime for experimenting
-with memory management and serving behavior.
+### Methodology & Transparency
+- **Hardware:** Intel Core i5-13420H (4 P-Cores, 4 E-Cores, AVX2, 16 GB RAM, Linux).
+- **Dataset:** `5,000,000` real vectors and metadata (`dump`, `date`, `language_score`, `token_count`) streamed across 50 chronological Parquet shards of HuggingFace [`Qdrant/FineWeb-10B`](https://huggingface.co/datasets/Qdrant/FineWeb-10B). Due to 16 GB laptop RAM, embeddings (`Alibaba-NLP/gte-multilingual-base`) are truncated to **96D** and unit-normalized; **both Qdrant and NitroRAG index and query the exact same 5M × 96D vectors, metadata, and recomputed exact brute-force cosine ground truth**.
+- **Queries:** All 15 official `(Group A..E × Tier low/medium/high)` cells from Qdrant's `queries/gt_structured_filters_k1000.parquet` (MS MARCO v2.1 `test`), yielding **4,458 non-empty queries** (`186–333` valid queries per cell).
+- **Qdrant Baseline (v1.20.0, Isolated Single Collection, Default Settings):** `on_disk=False`, `on_disk_payload=False`, default HNSW (`m=16`, `ef_construct=100`, `full_scan_threshold=10000` KB/seg, `6` parallel segments), `INT8` (`always_ram=True`) with `rescore=True, oversampling=3.0`, payload indexes created prior to ingestion, plus Qdrant's built-in **ACORN** (`max_selectivity=0.4`) on multi-predicate Groups `D` and `E`. Latency uses Qdrant's internal Rust server timer (`resp["time"]`), excluding HTTP/client overhead.
+- **System Trade-Offs:** Qdrant is a full production database (**`9.2 min`** build, **`1.41 GB`** heap RSS + `1.92 GB` mmap FP32, live CRUD, 6-segment parallel search). NitroRAG is a static in-memory C++17 research engine (**`1.91 hr`** single-pass build, **`6.35 GB`** RSS including pre-faulted `1.92 GB` FP32 and `120 MB` in-RAM posting lists, **1 thread**).
 
-### Quantized Inference
-
-Implements block-wise Q8_0 quantization and AVX2-accelerated numerical kernels.
-
-### Paged KV Cache
-
-The KV cache is divided into fixed-size virtual pages rather than allocating a
-single contiguous buffer for the maximum sequence length.
-
-This reduces internal fragmentation and allows memory to be managed
-independently across requests.
-
-### Prefix Caching
-
-Repeated prefixes can share previously computed state using hash-based prefix
-lookup.
-
-### Continuous Batching
-
-Requests are scheduled at the iteration level with chunked prefill to improve
-resource utilization while limiting head-of-line blocking.
-
----
-## 🔄 Query Lifecycle
+### Results Across All 15 Official Cells
 
 <p align="center">
-  <img src="assets/Query Lifecycle.svg"
-       width="900">
+  <img src="assets/fig1b_multi_predicate_D_E.png" width="900">
 </p>
 
-1. **Client Gateway:** Python parses natural language into structured intents and embeds the query.
-2. **Retriever:** C++ Vector DB traverses the Joint Attribute Graph to find context.
-3. **Prompt Assembly:** Gateway concatenates retrieved document tokens with the user's prompt.
-4. **Prefix Cache:** Inference Engine hashes the prompt to locate shared memory blocks in $O(1)$ time.
-5. **Prefill / PagedAttention:** Engine computes missing tokens and allocates physical memory pages.
-6. **Continuous Scheduler:** Request is injected into the active batch for decoding.
-7. **Decode & Response:** Tokens are generated via AVX2 kernels and streamed over TCP back to the user.
+<p align="center">
+  <img src="assets/fig1a_single_predicate_A_B_C.png" width="900">
+</p>
+
+<p align="center">
+  <img src="assets/fig3_speedup_heatmap_and_p99.png" width="900">
+</p>
+
+### Summary Table (Matched `≥95%` Recall@10)
+
+| Cell (`ValidQ`) | Predicate | Qdrant v1.20.0 Default *(6 segs, In-RAM)* | Qdrant + ACORN *(v1.20.0)* | NitroRAG JAG *(1 thread; pure graph on 14/15 cells)* | Speedup vs. Qdrant |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **A \| low** (333) | `lang_score` | 96.01% @ 2.69 ms (p99 4.96) | — | **95.65% @ 0.51 ms** (p99 0.65) | **5.23×** |
+| **A \| med** (333) | `lang_score` | 97.42% @ 4.68 ms (p99 5.95) | — | **96.67% @ 1.75 ms** (p99 2.13) | **2.68×** |
+| **A \| high** (333) | `lang_score` | **95.71% @ 2.58 ms** (p99 3.42) | — | 95.17% @ 2.79 ms (p99 3.21) | **Qdrant 1.08×** |
+| **B \| low** (333) | `date` | 96.46% @ 2.36 ms (p99 3.09) | — | **96.19% @ 0.50 ms** (p99 0.61) | **4.71×** |
+| **B \| med** (327) | `date` | 96.94% @ 2.16 ms (p99 2.96) | — | **98.07% @ 0.85 ms** (p99 1.07) | **2.54×** |
+| **B \| high** (203) | `date` | 98.28% @ 1.67 ms (p99 2.41) | — | **98.67% @ 0.68 ms** (p99 0.83) | **2.44×** |
+| **C \| low** (333) | `dump` | 96.94% @ 3.09 ms (p99 3.96) | — | **97.72% @ 0.93 ms** (p99 1.14) | **3.32×** |
+| **C \| med** (333) | `dump` | 97.33% @ 2.32 ms (p99 3.22) | — | **97.72% @ 0.81 ms** (p99 1.01) | **2.88×** |
+| **C \| high** (186) | `dump` | 97.96% @ 1.69 ms (p99 2.51) | — | **98.06% @ 0.70 ms** (p99 0.92) | **2.40×** |
+| **D \| low** (333) | `date + dump` | 96.91% @ 3.57 ms (p99 4.67) | 97.15% @ 13.45 ms | **97.51% @ 0.98 ms** (p99 1.19) | **3.65×** *(13.8× vs ACORN)* |
+| **D \| med** (333) | `date + dump` | 97.81% @ 2.53 ms (p99 3.54) | 98.71% @ 14.01 ms | **97.48% @ 0.83 ms** (p99 1.02) | **3.05×** *(16.9× vs ACORN)* |
+| **D \| high** (201) | `date + dump` | 97.46% @ 1.02 ms (p99 1.46) | 99.20% @ 13.21 ms | **97.86% @ 0.70 ms** (p99 0.86) | **1.45×** *(18.8× vs ACORN)* |
+| **E \| low** (333) | `ls + dt + dmp` | 95.65% @ 4.25 ms (p99 5.70) | 95.68% @ 14.93 ms | **96.73% @ 1.01 ms** (p99 1.22) | **4.19×** *(14.7× vs ACORN)* |
+| **E \| med** (333) | `ls + dt + dmp` | 96.73% @ 2.87 ms (p99 4.73) | 99.52% @ 20.84 ms | **97.36% @ 1.55 ms** (p99 1.85) | **1.86×** *(13.5× vs ACORN)* |
+| **E \| high** (211) | `ls + dt + dmp` | 99.38% @ 2.01 ms *(full scan)* | 99.95% @ 2.24 ms *(p99 16.3)* | **96.45% @ 1.15 ms** *(pure graph `scan=0`)*<br>**99.24% @ 0.66 ms** *(hybrid `scan=20K`)* | **1.75×** *(pure graph)*<br>**3.04×** *(hybrid)* |
+
+**Key Observations:**
+- **Pure-Graph JAG (`scan=0`) vs. ACORN:** On multi-predicate filters (`D`, `E`), Qdrant's ACORN reaches high recall (`95.7%–100%`) via 2-hop query-time expansion at `13–21 ms` (`16–31 ms` p99). JAG shifts that connectivity cost to build time, achieving `96.5%–98.1%` recall in `0.70–1.55 ms` (`0.86–1.85 ms` p99).
+- **Where Qdrant Wins (`A | high`):** Qdrant wins `1.08×` on `A | high` (`~10%` `lang_score` selectivity) because `lang_score` received the smallest JAG edge budget (`18/92`), while Qdrant builds dedicated payload links per indexed field.
 
 ---
 
-### Benchmark Methodology
+## 3. Benchmark 2: 1M `Deep-Image-96` Full Selectivity Sweep (`100% → 0.002%`)
 
-- **Hardware:** Intel Core i5-13420H (4 P-Cores, 4 E-Cores, 16 GB RAM)
-- **Dataset:** 1,000,000 unique vectors (Deep-Image-96)
-- **Metadata:** 7 categorical fields + 1 continuous `price` field
-- **Execution:** Strict serial single-threaded execution
-- **Qdrant:** Server-side latency measurement to exclude Python/gRPC client
-  overhead
-- **Search budgets:** Equivalent `ef` / `L` budgets where applicable
-- **Metric:** Recall@10 and server-side p50 query latency
-- **Selectivity:** Number of documents satisfying the target filter divided
-  by the 1M-document corpus
+Evaluated with `nitro_jag_standalone.cpp` (`64 Spatial + 92 JAG`, single-pass build = `1,001.7 s`, `1,370 MB` RAM, hybrid `scan_threshold=20000`) vs. Qdrant Production defaults (server-side Rust timer):
 
-> **Important:** These are implementation-level benchmarks on the stated
-> hardware and workload, not a claim that NitroRAG is universally faster than
-> Qdrant. The purpose is to study the behavior of different filtered-search
-> architectures under extreme selectivity.
-
-Qdrant full_scan_threshold locked to 10 KB to prevent brute-force exact-scan
-### Fine-Grained Selectivity Sweep
-
-The table below reports representative points from the complete sweep.
-Qdrant's full FHNSW and ACORN sweep is included alongside NitroRAG so that
-recall/latency trade-offs can be compared directly.
-
-| Selectivity | Valid Docs | Qdrant FHNSW | ACORN | NitroRAG JAG |
-|:------------|----------:|:-------------|:------|:-------------|
-| **4.500%** | 45,000 | ef=512<br>Recall **99.18%**<br>p50 **3.693 ms** | ef=64<br>Recall **99.72%**<br>p50 **12.520 ms** | L=512<br>Recall **81.70%**<br>p50 **2.851 ms** |
-| **4.500%** | 45,000 | ef=1024<br>Recall **99.86%**<br>p50 **6.131 ms** | ef=64<br>Recall **99.72%**<br>p50 **12.520 ms** | L=1024<br>Recall **92.44%**<br>p50 **5.299 ms** |
-| **2.000%** | 20,000 | ef=512<br>Recall **98.10%**<br>p50 **3.454 ms** | ef=64<br>Recall **99.84%**<br>p50 **12.024 ms** | L=512<br>Recall **82.36%**<br>p50 **2.366 ms** |
-| **2.000%** | 20,000 | ef=1024<br>Recall **99.28%**<br>p50 **6.066 ms** | ef=64<br>Recall **99.84%**<br>p50 **12.024 ms** | L=1024<br>Recall **94.36%**<br>p50 **4.466 ms** |
-| **1.000%** | 10,000 | ef=512<br>Recall **96.16%**<br>p50 **3.433 ms** | ef=64<br>Recall **99.90%**<br>p50 **13.608 ms** | L=512<br>Recall **87.06%**<br>p50 **2.337 ms** |
-| **1.000%** | 10,000 | ef=1024<br>Recall **98.16%**<br>p50 **5.670 ms** | ef=64<br>Recall **99.90%**<br>p50 **13.608 ms** | L=1024<br>Recall **96.22%**<br>p50 **4.143 ms** |
-| **0.500%** | 5,000 | ef=512<br>Recall **94.06%**<br>p50 **4.125 ms** | ef=64<br>Recall **100.00%**<br>p50 **13.156 ms** | L=512<br>Recall **90.82%**<br>p50 **2.023 ms** |
-| **0.500%** | 5,000 | ef=1024<br>Recall **95.62%**<br>p50 **5.301 ms** | ef=64<br>Recall **100.00%**<br>p50 **13.156 ms** | L=1024<br>Recall **96.96%**<br>p50 **3.846 ms** |
-| **0.200%** | 2,000 | ef=512<br>Recall **48.94%**<br>p50 **3.625 ms** | ef=64<br>Recall **100.00%**<br>p50 **11.465 ms** | L=512<br>Recall **91.40%**<br>p50 **1.865 ms** |
-| **0.200%** | 2,000 | ef=1024<br>Recall **48.94%**<br>p50 **3.452 ms** | ef=64<br>Recall **100.00%**<br>p50 **11.465 ms** | L=1024<br>Recall **92.76%**<br>p50 **3.571 ms** |
-| **0.100%** | 1,000 | ef=512<br>Recall **38.84%**<br>p50 **2.325 ms** | ef=64<br>Recall **100.00%**<br>p50 **9.890 ms** | L=512<br>Recall **83.56%**<br>p50 **1.167 ms** |
-| **0.100%** | 1,000 | ef=1024<br>Recall **38.84%**<br>p50 **2.331 ms** | ef=64<br>Recall **100.00%**<br>p50 **9.890 ms** | L=1024<br>Recall **88.98%**<br>p50 **1.425 ms** |
-| **0.050%** | 500 | ef=512<br>Recall **7.32%**<br>p50 **2.010 ms** | ef=64<br>Recall **99.98%**<br>p50 **13.037 ms** | L=512<br>Recall **78.90%**<br>p50 **0.754 ms** |
-| **0.050%** | 500 | ef=1024<br>Recall **7.32%**<br>p50 **2.188 ms** | ef=64<br>Recall **99.98%**<br>p50 **13.037 ms** | L=1024<br>Recall **95.10%**<br>p50 **1.695 ms** |
-| **0.020%** | 200 | ef=512<br>Recall **3.30%**<br>p50 **1.904 ms** | ef=64<br>Recall **98.36%**<br>p50 **8.916 ms** | L=512<br>Recall **80.54%**<br>p50 **0.793 ms** |
-| **0.020%** | 200 | ef=1024<br>Recall **3.30%**<br>p50 **1.900 ms** | ef=64<br>Recall **98.36%**<br>p50 **8.916 ms** | L=1024<br>Recall **94.64%**<br>p50 **1.834 ms** |
-| **0.010%** | 100 | ef=512<br>Recall **6.84%**<br>p50 **2.829 ms** | ef=64<br>Recall **92.18%**<br>p50 **7.312 ms** | L=512<br>Recall **77.24%**<br>p50 **0.811 ms** |
-| **0.010%** | 100 | ef=1024<br>Recall **6.84%**<br>p50 **3.080 ms** | ef=64<br>Recall **92.18%**<br>p50 **7.312 ms** | L=1024<br>Recall **86.02%**<br>p50 **1.838 ms** |
-| **0.005%** | 50 | ef=512<br>Recall **9.34%**<br>p50 **2.565 ms** | ef=64<br>Recall **81.48%**<br>p50 **5.478 ms** | L=512<br>Recall **72.34%**<br>p50 **0.809 ms** |
-| **0.005%** | 50 | ef=1024<br>Recall **9.34%**<br>p50 **2.694 ms** | ef=64<br>Recall **81.48%**<br>p50 **5.478 ms** | L=1024<br>Recall **78.34%**<br>p50 **1.863 ms** |
-| **0.002%** | 20 | ef=512<br>Recall **15.30%**<br>p50 **2.611 ms** | ef=64<br>Recall **45.44%**<br>p50 **3.490 ms** | L=512<br>Recall **69.12%**<br>p50 **0.818 ms** |
-| **0.002%** | 20 | ef=1024<br>Recall **15.30%**<br>p50 **2.479 ms** | ef=64<br>Recall **45.44%**<br>p50 **3.490 ms** | L=1024<br>Recall **76.34%**<br>p50 **1.834 ms** |
-
-
-> **Note:** The complete sweep contains additional search-budget points
-> (`ef/L = 128, 256, 512, 1024, 2048`) and is available in
-> [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
-
-### What the Sweep Shows
-
-Three distinct operating regimes emerge from the selectivity sweep:
-
-**1. Moderate selectivity — recall can be purchased with compute**
-
-At 0.5–4.5% selectivity, both FHNSW and NitroRAG improve recall as their search
-budget increases. ACORN reaches near-perfect recall even at its lowest tested
-`ef=64`, but with substantially higher query latency.
-
-NitroRAG operates at considerably lower latency across the tested budgets, while
-its recall remains below ACORN in this regime. Increasing `L` provides a
-latency-for-recall trade-off, with NitroRAG reaching **96.96% recall at 0.5%
-selectivity with L=1024**.
-
-**2. Extreme selectivity — FHNSW begins to collapse**
-
-Below approximately 0.2% selectivity, FHNSW recall deteriorates sharply and
-additional `ef` provides little or no improvement.
-
-For example, at 0.05% selectivity, FHNSW remains at only **7.32% recall** even
-with `ef=2048`.
-
-NitroRAG also loses recall as the valid intersection becomes increasingly
-sparse, but its query latency remains substantially lower across the tested
-budgets. At 0.05% selectivity, NitroRAG reaches **95.10% recall at L=1024 with
-a 1.695 ms p50**, compared with FHNSW's 7.32% recall at 2.188 ms.
-
-**3. ACORN — high recall with a latency trade-off**
-
-ACORN maintains substantially higher recall than FHNSW and NitroRAG across most
-of the extreme-filter regime. In this benchmark, ACORN achieves this recall
-starting from its lowest tested budget, `ef=64`, but with significantly greater
-query-time cost.
-
-For example, at 0.10% selectivity:
-
-- **FHNSW:** 6.84% recall @ `ef=2048`, 2.341 ms
-- **ACORN:** 100.00% recall @ `ef=64`, 9.890 ms
-- **NitroRAG:** 86.02% recall @ `L=1024`, 1.838 ms
-
-At 0.05% selectivity:
-
-- **FHNSW:** 7.32% recall @ `ef=2048`, 2.188 ms
-- **ACORN:** 99.98% recall @ `ef=64`, 13.037 ms
-- **NitroRAG:** 95.10% recall @ `L=1024`, 1.695 ms
-
-At the most selective tested point, 0.002%:
-
-- **FHNSW:** 15.30% recall @ `ef=2048`, 2.517 ms
-- **ACORN:** 45.44% recall @ `ef=64`, 3.490 ms
-- **NitroRAG:** 76.34% recall @ `L=1024`, 1.834 ms
-
-These results illustrate the central trade-off explored by NitroRAG:
-
-> **Query-time multi-hop exploration can recover substantial recall, but this
-> comes with additional latency. Attribute-aware routing can instead shift
-> more of the filtering/navigation work into the graph structure itself,
-> reducing query-time work.**
-
-Importantly, the sweep does **not** show NitroRAG universally outperforming
-ACORN on recall. Rather, it shows a different operating point: **lower query
-latency with competitive recall, particularly as filter selectivity becomes
-extreme.**
-
-### Selected Extreme-Filter Comparison
-
-The following table compares the highest tested NitroRAG operating point
-(`L=1024`) against Qdrant FHNSW at `ef=2048` and ACORN at its lowest tested
-budget (`ef=64`).
-
-| Selectivity | System | Budget | Recall@10 | p50 |
-|:------------|:-------|-------:|----------:|----:|
-| **0.10%** | Qdrant FHNSW | `ef=2048` | 38.84% | 2.341 ms |
-| **0.10%** | Qdrant ACORN | `ef=64` | **100.00%** | 9.890 ms |
-| **0.10%** | **NitroRAG JAG** | **`L=1024`** | **88.98%** | **1.425 ms** |
-| **0.05%** | Qdrant FHNSW | `ef=2048` | 7.32% | 2.179 ms |
-| **0.05%** | Qdrant ACORN | `ef=64` | **99.98%** | 13.037 ms |
-| **0.05%** | **NitroRAG JAG** | **`L=1024`** | **95.10%** | **1.695 ms** |
-| **0.02%** | Qdrant FHNSW | `ef=2048` | 3.30% | 1.905 ms |
-| **0.02%** | Qdrant ACORN | `ef=64` | **98.36%** | 8.916 ms |
-| **0.02%** | **NitroRAG JAG** | **`L=1024`** | **94.64%** | **1.834 ms** |
-| **0.01%** | Qdrant FHNSW | `ef=2048` | 6.84% | 2.828 ms |
-| **0.01%** | Qdrant ACORN | `ef=64` | **92.18%** | 7.312 ms |
-| **0.01%** | **NitroRAG JAG** | **`L=1024`** | **86.02%** | **1.838 ms** |
-| **0.005%** | Qdrant FHNSW | `ef=2048` | 9.34% | 2.802 ms |
-| **0.005%** | Qdrant ACORN | `ef=64` | **81.48%** | 5.478 ms |
-| **0.005%** | **NitroRAG JAG** | **`L=1024`** | **78.34%** | **1.863 ms** |
-| **0.002%** | Qdrant FHNSW | `ef=2048` | 15.30% | 2.517 ms |
-| **0.002%** | Qdrant ACORN | `ef=64` | **45.44%** | 3.490 ms |
-| **0.002%** | **NitroRAG JAG** | **`L=1024`** | **76.34%** | **1.834 ms** |
-
-**Key observation:** As selectivity reaches the extreme tail, NitroRAG's
-latency remains relatively stable while its recall becomes competitive with
-—or, at 0.002%, exceeds—the measured ACORN recall. This is the primary result
-of the sweep, rather than a claim of universal superiority over ACORN.
-
-### Key Takeaway
-
-NitroRAG is not attempting to replace Qdrant across every workload.
-
-The experiment targets a narrower question:
-
-> **Can attribute-aware graph construction reduce the cost of filtered
-> nearest-neighbor search when the valid result set becomes extremely sparse?**
-
-On this workload, the answer is promising. NitroRAG maintains substantially
-lower p50 latency than ACORN while retaining useful recall deep into the
-extreme-selectivity regime. At 0.002% selectivity, NitroRAG reaches 76.34%
-recall at 1.834 ms, compared with 45.44% recall at 3.490 ms for ACORN.
-
-The trade-off is explicit: **ACORN prioritizes recall; NitroRAG prioritizes
-low query-time work and predictable latency.**
-
-More details on Benchmarks, Architecture and Methodology is in `docs/ARCHITECTURE.md`
-
-This is the architectural trade-off investigated by the project, rather than
-a claim of general superiority over production vector databases.
----
-
-# Microarchitectural Optimization
-
-A significant part of the project focused on understanding where the query
-latency was actually being spent.
-
-The search kernel was optimized using:
-
-- AVX2 SIMD distance and predicate evaluation
-- cache-conscious data layout
-- explicit prefetch lookahead
-- reusable thread-local query workspaces
-- generation-based visited arrays
-- reduced branch and allocation overhead
-- memory-access pipelining
-
-The optimization process was driven by profiling and repeated latency
-measurements rather than only algorithmic complexity.
+| Selectivity | Valid Docs | NitroRAG Single-Pass | Qdrant Production (Default) | Speedup |
+| :--- | :---: | :--- | :--- | :--- |
+| **100%** | 1,000,000 | **95.00% @ 0.687 ms** (1,344 QPS) | 96.00% @ 3.591 ms *(ef=512)* | **5.23×** |
+| **50%** | 500,000 | **97.02% @ 1.774 ms** (563 QPS) | 96.44% @ 4.971 ms *(ef=512)* | **2.80×** |
+| **10%** | 100,000 | **96.44% @ 1.342 ms** (737 QPS) | 96.08% @ 2.059 ms *(ef=256)* | **1.53×** |
+| **4.5%** | 45,000 | **95.82% @ 1.413 ms** (700 QPS) | 95.22% @ 8.162 ms *(ef=2048)* | **5.78×** |
+| **2.0%** | 20,000 | **100.00% @ 0.204 ms** (4,413 QPS) | 84.86% @ 2.926 ms *(ef=512)* | **14.3×** |
+| **0.5%** | 5,000 | **100.00% @ 0.045 ms** (21,709 QPS) | 100.00% @ 4.928 ms | **109×** |
+| **0.002%** | 20 | **100.00% @ 0.002 ms** (425K QPS) | 95.02% @ 0.385 ms | **192×** |
 
 ---
 
-# Design Evolution
+## 4. CPU Transformer Runtime
 
-NitroRAG evolved through several iterations.
+NitroRAG also includes a standalone x86 CPU LLM serving runtime (`src/Inference/`, `src/Memory/`) featuring:
+- **Block-wise `Q8_0` Quantization & AVX2 GEMV/Attention kernels**
+- **Paged KV-Cache** (fixed-size virtual memory blocks to eliminate contiguous pre-allocation fragmentation)
+- **Radix Prefix Caching** ($O(1)$ shared prefix block reuse across requests)
+- **Continuous Batching** with iteration-level scheduling and chunked prefill
 
-### V1 — Contiguous Memory
-
-Initial implementation used straightforward contiguous allocations.
-
-This provided simple memory management but created scalability limitations for
-the inference runtime.
-
-### V2 — Paged KV Cache
-
-Introduced fixed-size KV-cache pages to remove the requirement for large
-contiguous allocations.
-
-This improved memory utilization but introduced additional pointer chasing.
-
-### V3 — SIMD & Prefix Caching
-
-Added AVX2 numerical kernels and prefix caching to recover compute efficiency
-and reduce repeated work.
-
-### V4 — Continuous Batching
-
-Introduced iteration-level scheduling and chunked prefill to improve CPU
-utilization across concurrent requests.
-
-### V5 — Joint Attribute Graph
-
-The vector-search architecture was redesigned around the 4-way JAG topology,
-followed by microarchitectural optimization of the traversal and candidate
-evaluation kernels.
+<p align="center">
+  <img src="assets/architecture.svg" width="850">
+</p>
 
 ---
 
-# Repository Structure
+## 5. Quick Start & Reproduction
 
-```text
-NitroRAG/
-├── README.md
-├── docs/
-│   └── ARCHITECTURE.md
-├── src/
-│   ├── VectorDB/
-│   ├── Inference/
-│   └── Memory/
-└── scripts/
-    ├── benchmarks/
-    ├── data_generation/
-    └── quantization/
-
-```
-
----
-
-##  Quick Start
-
-**Prerequisites:** GCC with AVX2 and OpenMP support, Python 3.10+.
+**Prerequisites:** GCC (`-O3 -march=native -fopenmp`, AVX2), Python 3.10+, Qdrant v1.20.0.
 
 ```bash
-# 1. Compile the microservices
-g++ -O3 -march=native -ffast-math -fopenmp src/Server_VectorDB.cpp -o vector_db
-g++ -O3 -march=native -ffast-math -fopenmp src/Server_Inference.cpp -o engine
+# 1. Stream 5M x 96D real vectors/metadata & compute exact brute-force GT for all 15 FineWeb-10B cells
+python3 build_official_qdrant_fineweb_5m.py 5000000 96 333
 
-# 2. Quantize model weights (FP32 -> Int8)
-python scripts/quantize_bin.py
+# 2. Benchmark Qdrant v1.20.0 Default (In-RAM, oversampling=3.0, + ACORN on D/E) & export binary queries
+python3 run_qdrant_production_default_5m.py --mode default --oversampling 3.0
 
-# 3. Boot the backend
-./vector_db & 
-./engine &
+# 3. Compile & run NitroRAG Threshold-JAG (Pure Graph & Hybrid)
+g++ -O3 -march=native -fopenmp nitro_fineweb_5m_final.cpp -o nitro_fineweb_5m_final
+./nitro_fineweb_5m_final --scan_threshold 0       # 100% pure graph traversal
+./nitro_fineweb_5m_final --scan_threshold 20000   # Hybrid (matches Qdrant full_scan_threshold)
 
-# 4. Start the client
-python scripts/agent.py
+# 4. Regenerate all benchmark figures
+python3 generate_fineweb_5m_plots.py
 ```
+Known Limitations
 
----
+    Static Index & Build Cost: Single-pass JAG construction takes ~1.91 hr on 5M vectors (vs. 9.2 min for Qdrant HNSW) and does not yet support streaming online updates/deletions.
 
-##  Known Limitations
+    Memory Footprint: Higher per-node degree (156 edges) + pre-faulted FP32 rerank vectors require 6.35 GB RAM at 5M × 96D.
 
-*   **CPU-Only:** Optimized strictly for x86 CPUs. No CUDA/GPU backend.
-*   **Model Support:** Hardcoded for Llama-2/3 style decoder-only architectures.
-*   **Static Graph:** The Vector DB does not support real-time streaming insertions/deletions.
-*   **Quantization:** Uses simple Block-Wise Q8_0 quantization. Does not support advanced methods like AWQ/GPTQ.
-*   **Single Node:** Services run locally; no RDMA or distributed multi-node clustering implemented.
+    CPU-Only / Single-Node: Strictly x86 AVX2 local execution (no distributed sharding, WAL, or GPU backend).
 
-##  Future Work
+References
 
-*   **Anisotropic Quantization:** Integrating ScaNN-style anisotropic vector quantization to minimize recall degradation while enabling higher compression ratios for billion-scale vector indices.
-*   **Pre-Retrieval Query Expansion (HyDE):** Routing queries through a lightweight draft model for intent restructuring prior to embedding generation.
-*   **Speculative Decoding:** Implementing a draft-model continuous batching loop to accelerate single-user token generation.
-*   **Streaming Vamana:** Supporting online vector insertions and deletions through incremental graph maintenance, eliminating the need for complete index reconstruction after dataset updates.
- 
-## 📚 References
+    JAG: H. Xu, G. Blelloch, L. Dhulipala, L. Gottesbüren, R. Jayaram, J. Łącki, JAG: Joint Attribute Graphs for Filtered Nearest Neighbor Search, arXiv:2602.10258, Feb 2026.
 
-*   [llama2.c](https://github.com/karpathy/llama2.c) (Andrej Karpathy)
-*   [vLLM: Easy, Fast, and Cheap LLM Serving with PagedAttention](https://arxiv.org/abs/2309.06180) (Kwon et al., 2023)
-*   [JAG: Joint Attribute Graphs for Filtered Nearest Neighbor Search](https://arxiv.org/abs/2402.10258) (Xu et al., 2024)
-*   [DiskANN: Fast Accurate Billion-point Nearest Neighbor Search](https://arxiv.org/abs/1912.01623) (Subramanya et al., 2019)
+    DiskANN: S. J. Subramanya et al., DiskANN: Fast Accurate Billion-point Nearest Neighbor Search on a Single Node, NeurIPS 2019.
+
+    Qdrant FineWeb-10B: Qdrant/FineWeb-10B Structured Filter Benchmark.
+
+    vLLM / llama2.c: W. Kwon et al., PagedAttention, SOSP 2023; A. Karpathy, llama2.c.
